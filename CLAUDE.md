@@ -27,4 +27,4 @@ then Untype-2; Trail is to be discussed after that.
 | Application | Tests |
 |---|---|
 | `../translator/agent` (sqlite) | `cargo test`; `cargo check --lib --no-default-features --target aarch64-apple-ios` |
-| `~/aiwork/tools/Untype-2`, `crates/untype-mac/src/meeting_agent` (jsonl) | `cargo test -p untype-mac --test meeting_agent_tests`; `cargo test -p untype --test meeting_agent_process` |
+| `~/aiwork/tools/untype`, `crates/untype-mac/src/meeting_agent` (jsonl) | `cargo test -p untype-mac --test meeting_agent_tests`; `cargo test -p untype --test meeting_agent_process` |
