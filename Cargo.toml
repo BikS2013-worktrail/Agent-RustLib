@@ -3,6 +3,7 @@ name = "agent-rustlib"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94.1"
+license = "MIT"
 publish = false
 description = "The core of an agent in Rust: models of eight providers, the loop of model and tools, and what it keeps (SQLite or JSON lines)."
 

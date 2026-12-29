@@ -60,3 +60,7 @@ cargo audit
 
 The target folder is `~/Library/Caches/agent-rustlib/target`. After a change also run the tests of the applications
 that use it (`CLAUDE.md`).
+
+## Licence
+
+MIT (`LICENSE`).
