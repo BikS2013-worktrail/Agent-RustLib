@@ -102,7 +102,7 @@ fn messages_from(entries: &[Entry], cut_answers: bool, cut: Cut) -> Vec<Message>
                     });
                 }
             }
-            Body::Tool { .. } | Body::Note { .. } | Body::Shortened { .. } => {}
+            Body::Tool { .. } | Body::Note { .. } | Body::Shortened { .. } | Body::Waiting { .. } | Body::Woken { .. } => {}
         }
     }
     out

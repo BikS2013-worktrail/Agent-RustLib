@@ -6,10 +6,10 @@ translator's agent, with the catalogue of models of untype.
 
 | Module | What it gives |
 |---|---|
-| `agent` | `Agent<A>`: `ask`, `resume`, `resume_all`, `stop`, `delete`, `test`, `configure`; `look` and `changed` for who shows a conversation. `App` is what the application implements; `Settings`, `Question`, `Words`, `Long` |
+| `agent` | `Agent<A>`: `ask`, `resume`, `resume_all`, `stop`, `delete`, `test`, `configure`, `wake`, `waiting`; `look` and `changed` for who shows a conversation. `replace_tools`. `App` is what the application implements (instructions; which tools a conversation is given; its own model for a conversation; calls in turn); `Settings`, `Question`, `Words`, `Long` |
 | `llm` | Eight providers in four wire formats, streamed: `openai`, `azure-openai` (Responses), `anthropic`, `azure-anthropic` (Anthropic's SDK), `gemini`, `ollama`, `litellm`, `mlx` (Chat Completions) |
 | `catalog` | 147 known models: window, longest answer, pictures, and what each is sent for thinking (`catalog.json`) |
-| `tools` | `Tool`, `Args`, `Cx`, `Output` (text, details, a picture); `memory_tools` |
+| `tools` | `Tool`, `Args`, `Cx`, `Output` (text, details, a picture); `memory_tools`. `Tool::waiting` with `Step`, `Wait`, `Call`, `Woken`: a call that waits for the user, for other work or for a time, also across a restart; `Agent::wake` ends it and `Agent::waiting` lists them |
 | `store` | The trait `Store` with the optional `Memories` and `CallLog`, and two stores ready to use |
 | `entry` | What a conversation is made of |
 

@@ -3,17 +3,23 @@
 mod common;
 
 use agent_rustlib::agent::{Agent, App, Long, Question, Settings, messages};
-use agent_rustlib::entry::{Body, Picture};
+use agent_rustlib::entry::{Body, Picture, ToolCall};
 use agent_rustlib::llm::{Message, Model};
 use agent_rustlib::store::{CallFilter, Conversation, JsonlOptions, JsonlStore, SqliteOptions, SqliteStore, Store, Words};
-use agent_rustlib::tools::{Output, Tool, memory_tools, text};
+use agent_rustlib::tools::{Output, Step, Tool, Wait, Wake, Woken, memory_tools, number, text};
 use common::*;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-struct Helper;
+#[derive(Default)]
+struct Helper {
+    /// The calls of an answer run one after the other.
+    in_turn: bool,
+    /// The model of the conversations about "elsewhere".
+    elsewhere: Option<Arc<Model>>,
+}
 
 impl App for Helper {
     type Place = String;
@@ -27,6 +33,12 @@ impl App for Helper {
     }
     fn offers(&self, tool: &str, c: &Conversation) -> bool {
         tool != "only_books" || c.subject.is_some()
+    }
+    fn in_turn(&self) -> bool {
+        self.in_turn
+    }
+    fn model(&self, c: &Conversation) -> Option<Arc<Model>> {
+        self.elsewhere.clone().filter(|_| c.subject.as_deref() == Some("elsewhere"))
     }
 }
 
@@ -68,6 +80,31 @@ fn tools() -> Vec<Tool<Helper>> {
             tokio::time::sleep(Duration::from_millis(400)).await;
             Ok(Output::new("done", Value::Null))
         }),
+        // Asks the user and waits for the answer: `firm` does not give way to a question, `ms` is how long it waits.
+        Tool::waiting(
+            "t",
+            "asks",
+            "Asks the user.",
+            json!({"what": text("What"), "ms": number("How long"), "firm": {"type": "boolean"}}),
+            &["what"],
+            |a, _, call| async move {
+                let done = |text: String| Ok(Step::Done(Output::new(text, Value::Null)));
+                match call.woken {
+                    None => Ok(Step::Wait(Wait {
+                        memo: json!({"what": a.need("what")?, "call": call.id}),
+                        until: a.number("ms")?.map(|ms| agent_rustlib::now_ms() + ms as i64),
+                        yields: !a.yes("firm"),
+                    })),
+                    Some(Woken {
+                        by: Wake::Answer(answer),
+                        memo,
+                        ..
+                    }) => done(format!("{} -> {answer}", memo["what"].as_str().unwrap())),
+                    Some(Woken { by: Wake::Expired, .. }) => done("no answer in time".into()),
+                    Some(Woken { by: Wake::Question, .. }) => done("the user asked something else".into()),
+                }
+            },
+        ),
         Tool::new("t", "breaks", "Breaks.", json!({}), &[], |_, _| async move { panic!("on purpose") }),
         Tool::new("t", "only_books", "x", json!({}), &[], |_, _| async move {
             Ok(Output::new("", Value::Null))
@@ -95,7 +132,11 @@ fn configured(address: &str, change: impl FnOnce(&mut Settings, &mut agent_rustl
 }
 
 fn agent(store: Arc<dyn Store>, s: Settings) -> Arc<Agent<Helper>> {
-    Agent::new(store, Helper, s, tools(), tokio::runtime::Handle::current())
+    agent_of(store, s, Helper::default())
+}
+
+fn agent_of(store: Arc<dyn Store>, s: Settings, helper: Helper) -> Arc<Agent<Helper>> {
+    Agent::new(store, helper, s, tools(), tokio::runtime::Handle::current())
 }
 
 /// "call NAME {json}; NAME {json}" makes the model call those tools; anything else is answered with what was said.
@@ -154,6 +195,8 @@ fn said(store: &dyn Store, id: i64) -> Vec<String> {
         Body::Tool { name, text, is_error, .. } => format!("{name}{} {text}", if is_error { "!" } else { "" }),
         Body::Note { summary, .. } => format!("note {summary}"),
         Body::Shortened { .. } => "shortened".into(),
+        Body::Waiting { name, .. } => format!("waiting {name}"),
+        Body::Woken { by, .. } => format!("woken {}", serde_json::to_string(&by).unwrap()),
     };
     store.entries(id).unwrap().into_iter().map(|e| entry(e.body)).collect()
 }
@@ -634,4 +677,418 @@ async fn who_looks_sees_every_text_once() {
         }
     }
     assert_eq!(shown, (0..40).map(|n| format!("user: q{n}.")).collect::<String>());
+}
+
+// ---------------------------------------------------------------- calls that wait
+
+/// The calls that wait in a conversation, by what they ask.
+fn waits(agent: &Agent<Helper>, id: i64) -> Vec<(String, String)> {
+    let live = agent.live(id);
+    live.waits
+        .iter()
+        .map(|w| (w.memo["what"].as_str().unwrap().to_string(), w.call_id.clone()))
+        .collect()
+}
+
+fn requests(server: &Server) -> usize {
+    server.asked.lock().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_call_waits_through_a_restart_and_goes_on_when_it_is_answered() {
+    for kind in ["sqlite", "jsonl"] {
+        let folder = tempfile::tempdir().unwrap();
+        let open = || -> Arc<dyn Store> {
+            match kind {
+                "sqlite" => sqlite(folder.path()),
+                _ => jsonl(folder.path()),
+            }
+        };
+        let server = server(play).await;
+        let id = {
+            let store = open();
+            let agent = agent(store.clone(), configured(&server.address, |_, _| {}));
+            let id = store.create(None, "t").unwrap();
+            agent.ask(id, Question::new(r#"call asks {"what": "send?"}"#)).unwrap();
+            settle(&agent, id).await;
+            assert_eq!(said(&*store, id)[1..], ["toolUse asks", "waiting asks"], "{kind}");
+            let live = agent.live(id);
+            assert!(!live.busy && live.tools.is_empty() && live.waits.len() == 1);
+            assert!(store.conversation(id).unwrap().running, "it is found again by this");
+            assert!(agent.resume(id, None).is_err(), "there is nothing to go on with while it waits");
+            id
+        };
+        // The program was closed and is opened again.
+        let store = open();
+        let agent = agent(store.clone(), configured(&server.address, |_, _| {}));
+        agent.resume_all().unwrap();
+        let waiting = agent.waiting().unwrap();
+        assert_eq!(waiting.len(), 1);
+        let (conversation, wait) = &waiting[0];
+        assert_eq!(
+            (*conversation, wait.name.as_str(), &wait.memo["what"]),
+            (id, "asks", &json!("send?"))
+        );
+        assert_eq!(
+            wait.memo["call"],
+            json!(wait.call_id),
+            "a tool knows its call when it begins to wait"
+        );
+        let entries = store.entries(id).unwrap();
+        let entry = entries.iter().find(|e| e.id == wait.id).unwrap();
+        assert!(
+            matches!(entry.body, Body::Waiting { .. }),
+            "a wait's number is its entry's, also after a restart"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(requests(&server), 1, "the model is not asked while a call waits");
+        assert!(matches!(
+            agent.wake(id, "another", Wake::Expired),
+            Err(agent_rustlib::Error::NotFound(_))
+        ));
+
+        agent.wake(id, &wait.call_id, Wake::Answer(json!("yes"))).unwrap();
+        settle(&agent, id).await;
+        assert_eq!(
+            said(&*store, id)[3..],
+            [
+                r#"woken {"answer":"yes"}"#,
+                r#"asks send? -> "yes""#,
+                r#"stop tool: send? -> "yes""#
+            ],
+            "{kind}"
+        );
+        assert!(!store.conversation(id).unwrap().running);
+        assert!(agent.waiting().unwrap().is_empty());
+        assert!(agent.wake(id, &wait.call_id, Wake::Expired).is_err(), "a wait ends once");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_ends_when_its_time_is_over_also_while_the_program_was_closed() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = server(play).await;
+    let ended = |store: Arc<dyn Store>, id: i64| async move {
+        let wait = async {
+            while store.conversation(id).unwrap().running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait).await.expect("the wait ends");
+    };
+    let store = sqlite(folder.path());
+    let one = agent(store.clone(), configured(&server.address, |_, _| {}));
+    let id = store.create(None, "t").unwrap();
+    one.ask(id, Question::new(r#"call asks {"what": "x", "ms": 60}"#)).unwrap();
+    settle(&one, id).await;
+    assert_eq!(waits(&one, id).len(), 1);
+    ended(store.clone(), id).await;
+    assert_eq!(
+        said(&*store, id)[3..],
+        [r#"woken "expired""#, "asks no answer in time", "stop tool: no answer in time"]
+    );
+
+    // Its time ran out while nothing was running.
+    let other = store.create(None, "t").unwrap();
+    one.ask(other, Question::new(r#"call asks {"what": "x", "ms": 80}"#)).unwrap();
+    settle(&one, other).await;
+    drop(one);
+    drop(store);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let store = sqlite(folder.path());
+    assert_eq!(said(&*store, other).last().unwrap(), "waiting asks");
+    let two = agent(store.clone(), configured(&server.address, |_, _| {}));
+    two.resume_all().unwrap();
+    ended(store.clone(), other).await;
+    assert_eq!(said(&*store, other).last().unwrap(), "stop tool: no answer in time");
+}
+
+#[tokio::test]
+async fn a_question_ends_a_wait_that_gives_way_and_waits_for_one_that_does_not() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = jsonl(folder.path());
+    let server = server(play).await;
+    let agent = agent(store.clone(), configured(&server.address, |s, _| s.questions_wait = true));
+    let id = store.create(None, "t").unwrap();
+    agent.ask(id, Question::new(r#"call asks {"what": "send?"}"#)).unwrap();
+    settle(&agent, id).await;
+    agent.ask(id, Question::new("and now")).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(
+        said(&*store, id)[2..],
+        [
+            "waiting asks",
+            r#"woken "question""#,
+            "asks the user asked something else",
+            "user and now",
+            "stop user: and now"
+        ]
+    );
+    assert!(!store.conversation(id).unwrap().running);
+
+    // One that does not give way: the question waits for it.
+    let id = store.create(None, "t").unwrap();
+    agent
+        .ask(id, Question::new(r#"call asks {"what": "sure?", "firm": true}"#))
+        .unwrap();
+    settle(&agent, id).await;
+    agent.ask(id, Question::new("later")).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(said(&*store, id).last().unwrap(), "waiting asks");
+    let call = waits(&agent, id).remove(0).1;
+    agent.wake(id, &call, Wake::Answer(json!(true))).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(
+        said(&*store, id)[3..],
+        [r#"woken {"answer":true}"#, "asks sure? -> true", "user later", "stop user: later"]
+    );
+
+    // Where questions do not wait, it is refused as during an answer.
+    agent.configure(configured(&server.address, |_, _| {}));
+    let id = store.create(None, "t").unwrap();
+    agent
+        .ask(id, Question::new(r#"call asks {"what": "sure?", "firm": true}"#))
+        .unwrap();
+    settle(&agent, id).await;
+    assert!(
+        agent
+            .ask(id, Question::new("no"))
+            .unwrap_err()
+            .to_string()
+            .contains("has not ended")
+    );
+}
+
+#[tokio::test]
+async fn stopping_gives_up_the_calls_that_wait() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = sqlite(folder.path());
+    let server = server(play).await;
+    let agent = agent(store.clone(), configured(&server.address, |_, _| {}));
+    let id = store.create(None, "t").unwrap();
+    agent
+        .ask(id, Question::new(r#"call asks {"what": "send?", "firm": true}"#))
+        .unwrap();
+    settle(&agent, id).await;
+    let call = waits(&agent, id).remove(0).1;
+    agent.stop(id).await;
+    assert_eq!(said(&*store, id)[2..], ["waiting asks", "aborted "]);
+    assert!(!store.conversation(id).unwrap().running && agent.live(id).waits.is_empty());
+    assert!(agent.wake(id, &call, Wake::Answer(json!(1))).is_err());
+    // The model is told that the call had no result.
+    agent.ask(id, Question::new("go on")).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(said(&*store, id).last().unwrap(), "stop user: go on");
+    let asked = server.asked.lock().unwrap();
+    let sent = asked.last().unwrap().1["messages"].as_array().unwrap();
+    assert!(
+        sent.iter()
+            .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("cut off"))
+    );
+}
+
+#[tokio::test]
+async fn the_calls_of_one_answer_wait_each_for_itself() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = sqlite(folder.path());
+    let server = server(play).await;
+    let agent = agent(store.clone(), configured(&server.address, |_, _| {}));
+    let id = store.create(None, "t").unwrap();
+    let question = r#"call asks {"what": "a", "firm": true}; asks {"what": "b", "firm": true}; slow {}"#;
+    agent.ask(id, Question::new(question)).unwrap();
+    // Answered while another tool of the answer still works.
+    until(&agent, id, |l| l.waits.len() == 2).await;
+    let call = |what: &str| waits(&agent, id).into_iter().find(|w| w.0 == what).unwrap().1;
+    assert!(agent.live(id).busy);
+    agent.wake(id, &call("a"), Wake::Answer(json!(1))).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(waits(&agent, id).len(), 1);
+    assert_eq!(requests(&server), 1);
+    let talk = said(&*store, id);
+    assert!(talk.contains(&"slow done".to_string()) && talk.contains(&"asks a -> 1".to_string()));
+
+    agent.wake(id, &call("b"), Wake::Answer(json!(2))).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(said(&*store, id).last().unwrap(), "stop tool: done");
+    let asked = server.asked.lock().unwrap();
+    let sent = asked.last().unwrap().1["messages"].as_array().unwrap();
+    let results: Vec<&str> = sent
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(results, ["a -> 1", "b -> 2", "done"], "in the order of the calls");
+}
+
+#[tokio::test]
+async fn a_tool_that_was_woken_when_the_program_ended_is_not_asked_twice() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = server(play).await;
+    let id = {
+        let store = sqlite(folder.path());
+        let id = store.create(None, "t").unwrap();
+        store.append(id, Body::user("ask them")).unwrap();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "asks".into(),
+            arguments: json!({"what": "send?"}),
+        };
+        let answer = Body::Assistant {
+            text: String::new(),
+            thinking: String::new(),
+            tool_calls: vec![call],
+            model: "any".into(),
+            usage: None,
+            stop_reason: "toolUse".into(),
+            error: None,
+            duration_ms: None,
+            raw: None,
+        };
+        store.append(id, answer).unwrap();
+        let waiting = Body::Waiting {
+            call_id: "c1".into(),
+            name: "asks".into(),
+            memo: json!({"what": "send?"}),
+            until: None,
+            yields: true,
+        };
+        store.append(id, waiting).unwrap();
+        let woken = Body::Woken {
+            call_id: "c1".into(),
+            by: Wake::Answer(json!("yes")),
+        };
+        store.append(id, woken).unwrap();
+        store.set_running(id, true).unwrap();
+        id
+    };
+    let store = sqlite(folder.path());
+    let agent = agent(store.clone(), configured(&server.address, |_, _| {}));
+    agent.resume_all().unwrap();
+    settle(&agent, id).await;
+    let talk = said(&*store, id);
+    assert!(
+        !talk.iter().any(|t| t.starts_with("asks")),
+        "what it did once it does not do again: {talk:?}"
+    );
+    assert!(talk.last().unwrap().contains("cut off"));
+}
+
+#[tokio::test]
+async fn in_turn_the_calls_behind_one_that_waits_begin_when_it_has_its_result() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = server(play).await;
+    let in_turn = || Helper {
+        in_turn: true,
+        ..Helper::default()
+    };
+    let question = r#"call asks {"what": "a", "firm": true}; slow {}; asks {"what": "b", "firm": true}"#;
+    let id = {
+        let store = sqlite(folder.path());
+        let agent = agent_of(store.clone(), configured(&server.address, |_, _| {}), in_turn());
+        let id = store.create(None, "t").unwrap();
+        agent.ask(id, Question::new(question)).unwrap();
+        settle(&agent, id).await;
+        assert_eq!(
+            said(&*store, id)[2..],
+            ["waiting asks"],
+            "nothing behind the call that waits has begun"
+        );
+        id
+    };
+    // Also after the program was closed: what had not begun is not taken for cut off.
+    let store = sqlite(folder.path());
+    let agent = agent_of(store.clone(), configured(&server.address, |_, _| {}), in_turn());
+    agent.resume_all().unwrap();
+    let call = |what: &str| waits(&agent, id).into_iter().find(|w| w.0 == what).unwrap().1;
+    agent.wake(id, &call("a"), Wake::Answer(json!(1))).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(
+        said(&*store, id)[3..],
+        [r#"woken {"answer":1}"#, "asks a -> 1", "slow done", "waiting asks"]
+    );
+    assert_eq!(requests(&server), 1);
+    agent.wake(id, &call("b"), Wake::Answer(json!(2))).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(said(&*store, id).last().unwrap(), "stop tool: b -> 2");
+
+    // Without a wait they simply run in the model's order.
+    let id = store.create(None, "t").unwrap();
+    agent.ask(id, Question::new(r#"call slow {}; look {"at": "x"}"#)).unwrap();
+    settle(&agent, id).await;
+    let talk = said(&*store, id);
+    assert!(talk[2] == "slow done" && talk[3].starts_with("look x"), "{talk:?}");
+}
+
+#[tokio::test]
+async fn a_conversation_can_run_on_a_model_of_its_own() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = sqlite(folder.path());
+    let (usual, other) = (server(play).await, server(play).await);
+    let elsewhere = Arc::new(Model::new(settings("ollama", "other", &other.address)).unwrap());
+    let helper = Helper {
+        elsewhere: Some(elsewhere),
+        ..Helper::default()
+    };
+    // Also where the settings have no model at all.
+    let mut none = configured(&usual.address, |_, _| {});
+    none.model = Err("no model is chosen".into());
+    let agent = agent_of(store.clone(), none, helper);
+    let own = store.create(Some("elsewhere"), "t").unwrap();
+    agent.ask(own, Question::new("one")).unwrap();
+    settle(&agent, own).await;
+    assert_eq!((requests(&usual), requests(&other)), (0, 1));
+    let Body::Assistant { model, .. } = store.entries(own).unwrap().pop().unwrap().body else {
+        panic!()
+    };
+    assert_eq!(model, "ollama/other");
+    let plain = store.create(None, "t").unwrap();
+    assert!(
+        agent
+            .ask(plain, Question::new("two"))
+            .unwrap_err()
+            .to_string()
+            .contains("no model is chosen")
+    );
+    agent.configure(configured(&usual.address, |_, _| {}));
+    agent.ask(plain, Question::new("two")).unwrap();
+    settle(&agent, plain).await;
+    assert_eq!((requests(&usual), requests(&other)), (1, 1));
+}
+
+#[tokio::test]
+async fn the_tools_can_be_replaced_while_it_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = sqlite(folder.path());
+    let server = server(play).await;
+    let agent = agent(store.clone(), configured(&server.address, |_, _| {}));
+    let id = store.create(None, "t").unwrap();
+    agent.ask(id, Question::new("call later {}")).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(said(&*store, id)[2], "later! There is no tool later.");
+    let later = |says: &'static str| {
+        Tool::new("t", "later", "Comes later.", json!({}), &[], move |_, _| async move {
+            Ok(Output::new(says, Value::Null))
+        })
+    };
+    agent.replace_tools(vec![later("here")]);
+    agent.ask(id, Question::new("call later {}")).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(said(&*store, id)[6], "later here");
+    let offered = |server: &Server| {
+        let asked = server.asked.lock().unwrap();
+        let tools = asked.last().unwrap().1["tools"].as_array().unwrap().clone();
+        tools.iter().filter(|t| t["function"]["name"] == "later").count()
+    };
+    assert_eq!(offered(&server), 1, "the model is told of it");
+    // Replaced, not added to; the tools it was made with stay.
+    agent.replace_tools(vec![later("changed")]);
+    agent.ask(id, Question::new("call later {}; slow {}")).unwrap();
+    settle(&agent, id).await;
+    let talk = said(&*store, id);
+    assert!(talk.contains(&"later changed".to_string()) && talk.contains(&"slow done".to_string()));
+    assert_eq!(offered(&server), 1);
+    agent.replace_tools(vec![]);
+    agent.ask(id, Question::new("call later {}")).unwrap();
+    settle(&agent, id).await;
+    assert_eq!(said(&*store, id).iter().rev().nth(1).unwrap(), "later! There is no tool later.");
 }

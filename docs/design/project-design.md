@@ -12,7 +12,45 @@ next begins, so a run cut off by a crash goes on from its last step (`resume`). 
   failed or was stopped, what waited is written down and not answered.
 - **Stopping** drops the request where it stands; the beginning is kept as an `aborted` answer.
 - **Failures.** Tried again after 2, 4, 8 … seconds or when the provider says, up to a minute, if it can pass. Spent quota cannot.
-- **Tools** run together. A tool that panics is an answer to the model, not the end.
+- **Tools** run together. A tool that panics is an answer to the model, not the end. An application whose tools change one
+  shared thing says `App::in_turn`: the calls of an answer then run one after the other, in the model's order.
+- **What an application may differ in** (methods of `App` with an answer of their own for who does not: added 2026-12-29 for
+  Finn). `model(conversation)`: the model of that conversation in the place of the settings' (a conversation on another
+  profile, a sub-agent). `gives(category, tool, conversation)`: `offers` by the tool's category too, for two tools of one name for two kinds of
+  conversation. `Agent::replace_tools`: a second list of tools, beside those the agent was made with, put in
+  place whole while it runs; it holds from the next request.
+
+## Calls that wait (`tools::Wait`, added 2026-12-29 for Finn)
+
+A tool made with `Tool::waiting` may answer `Step::Wait` in the place of a result: it waits for the user (an approval, an
+answer), for other work, or for a time. The wait is an entry (`Waiting`), so it is still there after the program was closed.
+
+- **The state.** When every other call of the answer has its result and some wait, the run ends and the conversation is
+  *parked*: not busy (`Live::busy` false, `Live::waits` filled), still `running` in the store. That flag is how the waits are
+  found again: the first touch of a running conversation reads its entries (`open_waits`). `Agent::waiting` lists them all.
+- **Waking.** `Agent::wake(conversation, call, Wake)` writes a `Woken` entry, then asks the tool again with the same
+  arguments and `Call::woken` (the wait's `memo`, since when, and what woke it: `Answer(value)`, `Expired`, `Question`). It may
+  wait again. When no call of the answer waits, the model is asked. A wake during the round (another tool still works) is
+  taken up after it. A call is known by the model's id for it, which the tool is given (`Call::id`) before it waits.
+- **A wait's number** (`LiveWait::id`) is the number of its `Waiting` entry: the same after a restart, for an application
+  that lists the waits by number.
+- **In turn** (`App::in_turn`). The calls behind one that waits have not begun; they begin when it has its result, also
+  after a restart. A call counts as begun when it has a result, a wait or a wake.
+- **Once.** A tool that was woken is not asked a second time: if the program ended between `Woken` and the result, the
+  model is told that the call was cut off, as for any call a crash interrupted.
+- **Time.** A wait with `until` is ended by `Wake::Expired`. The clock is looked at every 20 seconds, because a sleeping
+  machine does not count for a timer of the program. `resume_all` sets the clocks again after a start, and ends at once
+  the waits whose time passed meanwhile.
+- **A question meanwhile.** If every wait `yields`, they are woken with `Wake::Question`, their results are written, and
+  the question follows them. If one does not, the question waits or is refused, as during an answer (`questions_wait`); a
+  question that waits so is in memory only.
+- **Stopping** a parked conversation gives its waits up: an `aborted` answer is written, and the model is later told that
+  the calls were cut off. Any answer of the model after a `Waiting` entry means nobody waits.
+- **What the tool cannot rely on.** `Cx::place` is not kept: after a wake that began a new run it is none. What the tool
+  did before it waited it finds in its `memo`.
+- **JSON lines.** The two new kinds of entry did not change the version of the files (2): only an application whose
+  tools wait writes them, and neither application of 2026-12-29 has such tools. A program built before this day cannot
+  read a conversation that holds them.
 
 ## Too long for the model (`agent/long.rs`)
 

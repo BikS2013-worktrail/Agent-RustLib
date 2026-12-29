@@ -14,7 +14,8 @@ then Untype-2; Trail is to be discussed after that.
   constant, not a setting. Vendors' variables keep the vendors' names.
 - The files the stores write are read by programs in use. `SqliteStore` opens the translator's `agent.sqlite` unchanged;
   a change of `JsonlStore`'s lines needs a new version number and the reading of the old one.
-- Every step is written before it is shown.
+- Every step is written before it is shown. What ends a wait is written before the tool is asked again, and a tool that was
+  woken is never asked twice.
 - A provider's own form of an answer (`Raw`) goes back only to the model that made it, unchanged.
 - What is said in a conversation is never logged, but for the call log an application asks for by its store.
 - `tests/fixtures/requests.json` is a recording of how each model is asked: a difference is a decision, not an accident.

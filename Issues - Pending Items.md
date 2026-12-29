@@ -6,10 +6,15 @@
   requests is compared with the recording for every model, and the answers with a stand-in. OpenAI, Gemini and Azure OpenAI were asked
   for real, with tools; from untype-2 also with a picture.
 - `ollama`, `litellm` and `mlx` were tried against a stand-in only.
-- The catalogue is kept by hand; it has no Claude Opus 5.6 or Sonnet 5.6, and has models no longer offered (`gpt-5-mini`,
+- The catalogue is kept by hand and lacks Claude Opus 5.6 and Sonnet 5.6 (pi-ai 1.11.0 asks them as their 5.5
+  versions). Adding them was tried on 2026-12-29 and taken back: Untype-2's test `every_model_of_the_settings_can_be_asked`
+  counts the models (147), so the addition is made together with that project. It has models no longer offered (`gpt-5-mini`,
   `gemini-2.5-flash`). A model outside it can be used where `as_in_catalog` is off.
-- Not in version control: no repository was made, since it was not asked for.
 - `JsonlStore` is for one program at a time; nothing stops a second one.
+- **Calls that wait** (2026-12-29, for Finn; tried with a stand-in for the model on both stores, used by no application yet):
+  - a question asked while a call waits that does not give way is kept in memory only, and is lost if the program is closed;
+  - the files of `JsonlStore` kept their version (2) though `Waiting` and `Woken` are new kinds of line: a decision, see the design;
+  - `resume_all` must be called at the start, or the waits with a time are not ended when it passes.
 
 ## Dependency vetting log
 

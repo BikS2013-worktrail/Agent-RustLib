@@ -1,7 +1,7 @@
 //! The models that are known, by provider, with what each is and what it is sent.
 //!
 //! `catalog.json` was made for untype from the catalogue of pi-ai 1.5.2 (MIT) with the settings that library sent for
-//! each model. A new model is added there by hand. A model that is not here can be used too: it is then asked in the
+//! each model. A model that is not here can be used too: it is then asked in the
 //! general form of its provider.
 
 use serde::Deserialize;

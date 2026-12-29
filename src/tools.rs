@@ -2,6 +2,7 @@
 
 use crate::agent::{App, Shared};
 use crate::entry::Picture;
+pub use crate::entry::Wake;
 use crate::llm::ToolSpec;
 use crate::store::{Conversation, Memories, MemoryChange};
 use crate::{Error, Result, cut};
@@ -28,6 +29,43 @@ impl Output {
             picture: None,
         }
     }
+}
+
+/// A call that cannot answer yet: it waits for the user, for other work, or for a time. It is written down, so it still
+/// waits after the program was closed and opened again. `Agent::wake` ends it, and the tool is asked again with what
+/// woke it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wait {
+    /// What it waits for, in the application's own terms: for who shows it, and for the tool when it is woken.
+    pub memo: Value,
+    /// When it stops waiting, in milliseconds since 1970. None: it waits as long as it takes.
+    pub until: Option<i64>,
+    /// A question of the user ends it (`Wake::Question`). Otherwise the question waits, or is refused, as during an answer.
+    pub yields: bool,
+}
+
+/// What a tool that may wait gives.
+pub enum Step {
+    Done(Output),
+    Wait(Wait),
+}
+
+/// A wait that ended.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Woken {
+    /// The `memo` of the wait.
+    pub memo: Value,
+    /// When it began to wait.
+    pub since: i64,
+    pub by: Wake,
+}
+
+/// The call a tool is run for.
+pub struct Call {
+    /// The model's name for it: what `Agent::wake` is given.
+    pub id: String,
+    /// None the first time; the wait that ended when the tool is asked again.
+    pub woken: Option<Woken>,
 }
 
 /// What a call may reach.
@@ -111,7 +149,7 @@ impl Args {
     }
 }
 
-type Work = Pin<Box<dyn Future<Output = Result<Output>> + Send>>;
+type Work = Pin<Box<dyn Future<Output = Result<Step>> + Send>>;
 
 pub struct Tool<A: App> {
     pub name: &'static str,
@@ -119,7 +157,7 @@ pub struct Tool<A: App> {
     pub description: String,
     properties: Value,
     required: Vec<&'static str>,
-    work: Box<dyn Fn(Args, Cx<A>) -> Work + Send + Sync>,
+    work: Box<dyn Fn(Args, Cx<A>, Call) -> Work + Send + Sync>,
 }
 
 impl<A: App> Tool<A> {
@@ -134,13 +172,32 @@ impl<A: App> Tool<A> {
     where
         F: Future<Output = Result<Output>> + Send + 'static,
     {
+        Self::waiting(category, name, description, properties, required, move |a, c, _| {
+            let work = work(a, c);
+            async move { work.await.map(Step::Done) }
+        })
+    }
+
+    /// A tool that may wait: it gives `Step::Wait`, and is asked again, with the same arguments and `Call::woken`, when
+    /// the wait has ended. What it did before it waited it must find again in the `memo`.
+    pub fn waiting<F>(
+        category: &'static str,
+        name: &'static str,
+        description: impl Into<String>,
+        properties: Value,
+        required: &[&'static str],
+        work: impl Fn(Args, Cx<A>, Call) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<Step>> + Send + 'static,
+    {
         Self {
             name,
             category,
             description: description.into(),
             properties,
             required: required.to_vec(),
-            work: Box::new(move |a, c| Box::pin(work(a, c))),
+            work: Box::new(move |a, c, call| Box::pin(work(a, c, call))),
         }
     }
 
@@ -152,7 +209,19 @@ impl<A: App> Tool<A> {
         }
     }
 
+    /// Runs a tool that does not wait.
     pub async fn run(&self, arguments: &Value, cx: Cx<A>) -> Result<Output> {
+        let call = Call {
+            id: String::new(),
+            woken: None,
+        };
+        match self.step(arguments, cx, call).await? {
+            Step::Done(out) => Ok(out),
+            Step::Wait(_) => Err(Error::other(format!("{} waits: only an agent can run it.", self.name))),
+        }
+    }
+
+    pub async fn step(&self, arguments: &Value, cx: Cx<A>, call: Call) -> Result<Step> {
         let Some(given) = arguments.as_object() else {
             return Err(Error::bad("The arguments are not a JSON object."));
         };
@@ -162,7 +231,7 @@ impl<A: App> Tool<A> {
         if let Some(k) = self.required.iter().find(|k| given.get(**k).is_none_or(Value::is_null)) {
             return Err(Error::bad(format!("`{k}` is missing.")));
         }
-        (self.work)(Args(arguments.clone()), cx).await
+        (self.work)(Args(arguments.clone()), cx, call).await
     }
 }
 

@@ -44,6 +44,18 @@ pub struct Picture {
     pub data: String,
 }
 
+/// What ends the wait of a call.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Wake {
+    /// What it waited for came: the user's answer, the end of other work.
+    Answer(Value),
+    /// Its time ran out.
+    Expired,
+    /// The user asked something else instead.
+    Question,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Body {
@@ -85,6 +97,18 @@ pub enum Body {
     /// What no longer fits the model: the answers of tools before the entry `results_before` are left out, and all
     /// entries before `from`.
     Shortened { results_before: i64, from: i64 },
+    /// A call that cannot answer yet (`tools::Wait`). It waits until an entry `Woken` and then a `Tool` of the same call;
+    /// an answer of the model after it means that nobody waits any more.
+    Waiting {
+        call_id: String,
+        name: String,
+        /// What it waits for, in the application's own terms.
+        memo: Value,
+        until: Option<i64>,
+        yields: bool,
+    },
+    /// What ended the wait of a call. The call's result follows; where it does not, the program ended first.
+    Woken { call_id: String, by: Wake },
 }
 
 impl Body {
