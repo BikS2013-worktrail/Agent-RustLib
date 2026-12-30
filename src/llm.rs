@@ -770,10 +770,13 @@ impl Model {
         let max_tokens = self.max_output(r);
         let mut body = json!({
             "model": self.settings.model, "max_tokens": max_tokens, "stream": true,
-            // Behind the tools, so that its mark covers them too.
-            "system": [{"type": "text", "text": r.system, "cache_control": cached}],
             "messages": messages,
         });
+        // Behind the tools, so that its mark covers them too. Claude refuses the mark on an empty text, so a request
+        // without instructions has no system block at all.
+        if !r.system.is_empty() {
+            body["system"] = json!([{"type": "text", "text": r.system, "cache_control": cached}]);
+        }
         if !r.tools.is_empty() {
             body["tools"] = r
                 .tools
