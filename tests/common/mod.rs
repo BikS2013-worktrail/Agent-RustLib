@@ -114,6 +114,8 @@ pub fn settings(provider: &str, model: &str, address: &str) -> ModelSettings {
         ("OLLAMA_HOST", address),
         ("LITELLM_PROXY_URL", address),
         ("LITELLM_MASTER_KEY", "k"),
+        ("DEEPSEEK_API_KEY", "k"),
+        ("DEEPSEEK_BASE_URL", address),
     ];
     let vars: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     ModelSettings {

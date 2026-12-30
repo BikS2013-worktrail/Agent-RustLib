@@ -24,4 +24,5 @@
 
 ## Completed
 
+- 2026-12-30: the provider `deepseek`, for agent-daily-rs. Tested with a stand-in, and asked for real with tools over several rounds.
 - 2026-12-29: a text could be shown twice or missed while an answer became an entry: `look`.

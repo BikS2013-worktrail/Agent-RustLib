@@ -433,3 +433,67 @@ async fn a_model_of_ones_own_answers() {
     }
     assert!(again(&events("ollama", "any", list[..2].to_vec()).await.0.unwrap_err()));
 }
+
+#[tokio::test]
+async fn deepseek_is_sent_its_thinking_again() {
+    let list = vec![
+        json!({"choices": [{"delta": {"reasoning_content": "hm"}}]}),
+        json!({"choices": [{"delta": {"content": "Hi", "tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{\"a\":1}"}}]}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 2, "prompt_cache_hit_tokens": 5}}),
+    ];
+    let reply = events("deepseek", "deepseek-flash", list.clone()).await.0.unwrap();
+    assert_eq!((reply.stop.as_str(), reply.usage.input, reply.usage.cache_read), ("toolUse", 4, 5));
+
+    // With its thinking to the same model; without it, but never without the field, to another and after a cut answer.
+    let picture = Picture {
+        media_type: "image/png".into(),
+        data: "AA==".into(),
+    };
+    let asked = |name: &str, effort: &str| {
+        let mut s = common::settings("deepseek", name, "http://x");
+        let mut keyless = s.clone();
+        keyless.vars.remove("DEEPSEEK_API_KEY");
+        assert!(Model::new(keyless).is_err(), "the key is asked for");
+        s.vars.remove("DEEPSEEK_BASE_URL");
+        s.thinking = effort.into();
+        let messages = vec![
+            Message::User("q".into()),
+            answer("Hi", reply.calls.clone(), reply.raw.clone()),
+            Message::Tool {
+                call_id: "c1".into(),
+                name: "f".into(),
+                text: "seen".into(),
+                is_error: false,
+                picture: Some(picture.clone()),
+            },
+            Message::User("next".into()),
+        ];
+        Model::new(s).unwrap().prepare(&request(messages))
+    };
+    let p = asked("deepseek-flash", "medium");
+    assert_eq!(p.url(), "https://api.deepseek.com/chat/completions");
+    let m = &p.body["messages"];
+    assert_eq!(
+        (&m[2]["reasoning_content"], &m[2]["tool_calls"][0]["function"]["arguments"]),
+        (&json!("hm"), &json!("{\"a\":1}"))
+    );
+    assert_eq!(
+        (&m[3]["content"], &m[4]["content"][1]["image_url"]["url"]),
+        (&json!("seen"), &json!("data:image/png;base64,AA=="))
+    );
+    assert_eq!((&m[5]["content"], m.as_array().unwrap().len()), (&json!("next"), 6));
+    assert_eq!(
+        (&p.body["thinking"]["type"], &p.body["reasoning_effort"]),
+        (&json!("enabled"), &json!("high"))
+    );
+
+    let p = asked("deepseek-v4-pro", "off");
+    let m = &p.body["messages"];
+    assert_eq!((&m[2]["reasoning_content"], m.as_array().unwrap().len()), (&json!(""), 5));
+    assert!(m[3]["content"].as_str().unwrap().contains("image omitted"));
+    assert_eq!(
+        (&p.body["thinking"]["type"], p.body.get("reasoning_effort")),
+        (&json!("disabled"), None)
+    );
+}

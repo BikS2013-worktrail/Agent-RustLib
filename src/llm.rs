@@ -5,6 +5,9 @@
 //!   gemini                      Gemini generateContent
 //!   ollama, litellm, mlx        OpenAI chat completions
 //!
+//! And DeepSeek (`DEEPSEEK`), in the form of chat completions with its own rules for thinking. It is not in
+//! `PROVIDERS`, which applications offer to their users as the standard ones; who names it can use it.
+//!
 //! Nothing has a default: a missing setting is an error that names it. What a provider sends for its own later use
 //! (sealed thinking, signatures) is kept in `Raw` and sent back only to the same model. A model of the catalogue is
 //! asked as the catalogue says; any other in the general form of its provider.
@@ -31,6 +34,8 @@ pub const PROVIDERS: [&str; 8] = [
     "litellm",
     "mlx",
 ];
+/// Beside the standard ones, for an application that names it.
+pub const DEEPSEEK: &str = "deepseek";
 pub const THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// The variables a provider cannot do without.
@@ -44,6 +49,7 @@ pub fn needs(provider: &str) -> &'static [&'static str] {
         "ollama" => &["OLLAMA_HOST"],
         "litellm" => &["LITELLM_PROXY_URL", "LITELLM_MASTER_KEY"],
         "mlx" => &["OPENAI_BASE_URL"],
+        DEEPSEEK => &["DEEPSEEK_API_KEY"],
         _ => &[],
     }
 }
@@ -211,7 +217,7 @@ fn base(url: &str) -> &str {
 impl Model {
     pub fn new(settings: ModelSettings) -> Result<Self> {
         let mut problems = Vec::new();
-        if !PROVIDERS.contains(&settings.provider.as_str()) {
+        if !PROVIDERS.contains(&settings.provider.as_str()) && settings.provider != DEEPSEEK {
             problems.push(format!(
                 "The provider '{}' is not one of: {}.",
                 settings.provider,
@@ -418,6 +424,17 @@ impl Model {
                     _ => Vec::new(),
                 },
             },
+            DEEPSEEK => Prepared {
+                body: self.deepseek_body(r),
+                url: format!(
+                    "{}/chat/completions",
+                    match self.var("DEEPSEEK_BASE_URL") {
+                        "" => "https://api.deepseek.com",
+                        url => base(url),
+                    }
+                ),
+                headers: vec![bearer(self.var("DEEPSEEK_API_KEY"))],
+            },
             local => {
                 let (url, headers) = match local {
                     "ollama" => {
@@ -610,6 +627,61 @@ impl Model {
         body
     }
 
+    // ---------------------------------------------------------------- DeepSeek
+
+    /// Chat completions, with what DeepSeek asks for beside it (api-docs.deepseek.com/guides/thinking_mode): thinking is
+    /// switched on or off by its own setting, and in a request with tools every earlier answer goes back with its
+    /// `reasoning_content`, or the request is refused (400).
+    fn deepseek_body(&self, r: &Request) -> Value {
+        let mut body = self.chat_body(r);
+        let mut messages = vec![body["messages"][0].take()];
+        // A tool's answer is text; its pictures follow the answers of the round, in a message of the user's.
+        let mut pictures: Vec<Value> = Vec::new();
+        let sees = self.deepseek_sees();
+        for (m, plain) in r.messages.iter().zip(body["messages"].as_array_mut().into_iter().flatten().skip(1)) {
+            if !matches!(m, Message::Tool { .. }) {
+                show(&mut messages, &mut pictures);
+            }
+            messages.push(match m {
+                Message::Assistant { raw, .. } => match self.raw(raw) {
+                    Some(own) => own[0].clone(),
+                    None => {
+                        plain["reasoning_content"] = json!("");
+                        plain.take()
+                    }
+                },
+                Message::Tool {
+                    call_id,
+                    text,
+                    picture: Some(p),
+                    ..
+                } if sees => {
+                    let url = format!("data:{};base64,{}", p.media_type, p.data);
+                    pictures.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                    json!({"role": "tool", "tool_call_id": call_id, "content": text})
+                }
+                _ => plain.take(),
+            });
+        }
+        show(&mut messages, &mut pictures);
+        body["messages"] = json!(messages);
+        body["thinking"] = json!({"type": if self.effort().is_some() { "enabled" } else { "disabled" }});
+        if let Some(effort) = self.effort() {
+            // It knows three efforts; these are the ones it takes the others for.
+            body["reasoning_effort"] = json!(match effort {
+                "minimal" | "low" => "low",
+                "max" => "max",
+                _ => "high",
+            });
+        }
+        body
+    }
+
+    /// Of DeepSeek's models Flash looks at pictures.
+    fn deepseek_sees(&self) -> bool {
+        self.settings.model.contains("flash")
+    }
+
     // ---------------------------------------------------------------- Gemini
 
     fn gemini_body(&self, r: &Request) -> Value {
@@ -797,6 +869,15 @@ impl Model {
             body["thinking"]["budget_tokens"] = json!((max_tokens / 2).max(1024).min(budget));
         }
         body
+    }
+}
+
+/// Puts the pictures of a round of tools behind its answers.
+fn show(messages: &mut Vec<Value>, pictures: &mut Vec<Value>) {
+    if !pictures.is_empty() {
+        let mut content = vec![json!({"type": "text", "text": "Attached image(s) from tool result:"})];
+        content.append(pictures);
+        messages.push(json!({"role": "user", "content": content}));
     }
 }
 

@@ -65,6 +65,12 @@ The body of a request is made here for all; Claude's is carried by Anthropic's S
 was sent. A redirect is never followed: it would take the key elsewhere. Silence, not length, ends a request (`timeout_secs`).
 A model outside the catalogue is asked in the general form of its provider.
 
+DeepSeek (2026-12-30, for agent-daily-rs) is asked by chat completions with its own rules
+(`api-docs.deepseek.com/guides/thinking_mode`): `thinking.type` switches thinking, three efforts are known, and in a request with
+tools every earlier answer goes back with its `reasoning_content`, or the request is refused (400). So its answers are kept whole
+as `Raw`; one without (cut off, or of another model) goes with an empty one. Pictures follow the answers of the round, for Flash.
+It is not in `PROVIDERS`, which the translator shows its user as the choices.
+
 ## Stores
 
 The trait has what the loop needs; memories and the call log are asked for (`memories()`, `call_log()`) and may be absent.

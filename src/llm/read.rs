@@ -110,7 +110,10 @@ impl Reader {
             "anthropic" | "azure-anthropic" => Self::Claude(Claude::default()),
             "openai" | "azure-openai" => Self::Responses(Responses::default()),
             "gemini" => Self::Gemini(Gemini::default()),
-            _ => Self::Chat(Chat::default()),
+            _ => Self::Chat(Chat {
+                keeps: provider == super::DEEPSEEK,
+                ..Chat::default()
+            }),
         }
     }
 
@@ -515,6 +518,8 @@ pub(super) struct Chat {
     reply: Reply,
     /// Id, name and arguments, by their index.
     calls: Vec<(String, String, String)>,
+    /// The answer goes back later as it was, with its thinking (DeepSeek).
+    keeps: bool,
 }
 
 impl Chat {
@@ -525,7 +530,8 @@ impl Chat {
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             let n = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
-            let cached = n("/prompt_tokens_details/cached_tokens");
+            // DeepSeek has a name of its own for it.
+            let cached = n("/prompt_tokens_details/cached_tokens").max(n("/prompt_cache_hit_tokens"));
             reply.usage = Usage {
                 input: n("/prompt_tokens").saturating_sub(cached),
                 output: n("/completion_tokens"),
@@ -564,6 +570,7 @@ impl Chat {
         match choice["finish_reason"].as_str() {
             Some("length") => reply.stop = "length".into(),
             Some("content_filter") => reply.stop = "refusal".into(),
+            Some("insufficient_system_resource") => return Err(Failure::again("the provider had no room to finish the answer")),
             Some(_) => reply.stop = "stop".into(),
             None => {}
         }
@@ -585,6 +592,18 @@ impl Chat {
                 arguments: arguments(&args),
             })
             .collect();
+        if self.keeps {
+            let mut own = json!({"role": "assistant", "content": reply.text, "reasoning_content": reply.thinking});
+            if !reply.calls.is_empty() {
+                // Arguments that were not JSON went to the tool as text; the provider is sent an object.
+                let calls = reply.calls.iter().map(|c| {
+                    json!({"id": c.id, "type": "function",
+                        "function": {"name": c.name, "arguments": super::object(&c.arguments).to_string()}})
+                });
+                own["tool_calls"] = calls.collect();
+            }
+            reply.raw = raw(vec![own]);
+        }
         Ok(reply)
     }
 }
