@@ -107,9 +107,9 @@ pub(super) enum Reader {
 impl Reader {
     pub(super) fn of(provider: &str) -> Self {
         match provider {
-            "anthropic" | "azure-anthropic" => Self::Claude(Claude::default()),
+            "anthropic" | "azure-anthropic" | super::VERTEX_ANTHROPIC => Self::Claude(Claude::default()),
             "openai" | "azure-openai" => Self::Responses(Responses::default()),
-            "gemini" => Self::Gemini(Gemini::default()),
+            "gemini" | super::VERTEX_GEMINI => Self::Gemini(Gemini::default()),
             _ => Self::Chat(Chat {
                 keeps: provider == super::DEEPSEEK,
                 ..Chat::default()

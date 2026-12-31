@@ -1,6 +1,6 @@
 //! The core of an agent, shared by the applications that carry one.
 //!
-//! - `llm`: one streamed turn of a model with tools, over eight providers. `catalog`: the models that are known, with
+//! - `llm`: one streamed turn of a model with tools, over eight providers and Vertex AI. `catalog`: the models that are known, with
 //!   what each is sent.
 //! - `agent`: the loop of model and tools over a conversation, with retries, stopping, resuming and long conversations.
 //! - `tools`: a tool, its arguments and its answer.

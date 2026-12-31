@@ -72,6 +72,18 @@ tools every earlier answer goes back with its `reasoning_content`, or the reques
 as `Raw`; one without (cut off, or of another model) goes with an empty one. Pictures follow the answers of the round, for Flash.
 It is not in `PROVIDERS`, which the translator shows its user as the choices.
 
+**Tokens** (2026-12-31, `llm/auth.rs`; asked for with the project intake). The user wants Entra ID beside the keys, and Vertex AI beside
+Azure, OpenAI, Anthropic and Gemini. How to enter is one variable and not a chain that tries what it finds, so that it is known which
+identity asks. No `AZURE_AUTH` means the key: every application in use goes on unchanged. The token is put on the request in `send`, for
+Claude too (the SDK is built without credentials), so `Prepared` and the log never hold it. The scope is `https://ai.azure.com/.default`.
+gcloud and `az` are run as programs: it costs no dependency (a service account's file would need RSA signing here).
+
+**Vertex AI.** Gemini and Claude in the forms they have; the SDK moves Claude's model into the address. Two more names and not in
+`PROVIDERS`, for the reason of DeepSeek. The catalogue gives Vertex its models by its own names (`claude-haiku-4-5@20251001`), without
+fallbacks and without `-latest`.
+
+**A fixed form** is asked with `prepare_as`, beside `prepare`, so that `Request` keeps its fields and the recorded requests stay.
+
 ## Stores
 
 The trait has what the loop needs; memories and the call log are asked for (`memories()`, `call_log()`) and may be absent.

@@ -69,7 +69,11 @@ pub async fn server(play: impl Fn(usize, &Value) -> Reply + Send + Sync + 'stati
                         .find_map(|l| l.strip_prefix("content-length: ")?.parse().ok())
                         .unwrap_or(0);
                     if request.len() >= at + 4 + length {
-                        break (head, serde_json::from_slice::<Value>(&request[at + 4..]).unwrap());
+                        break (head, {
+                            // A token is asked for with a form, or with nothing.
+                            let body = &request[at + 4..];
+                            serde_json::from_slice::<Value>(body).unwrap_or_else(|_| json!(String::from_utf8_lossy(body)))
+                        });
                     }
                 };
                 let n = {
