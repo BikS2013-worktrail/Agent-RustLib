@@ -49,6 +49,31 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| serde_json::from_str(includ
 /// Claude on Azure Foundry has no server-side fallback to another model.
 static AZURE_ANTHROPIC: LazyLock<Vec<Profile>> = LazyLock::new(|| CATALOG.anthropic.iter().map(Profile::without_fallbacks).collect());
 
+/// Vertex AI has none either. It writes the day of a model behind an `@`, and has no "latest" of a model that has a day.
+static VERTEX_ANTHROPIC: LazyLock<Vec<Profile>> = LazyLock::new(|| {
+    let all = &CATALOG.anthropic;
+    let dated = |p: &Profile| all.iter().any(|o| day(&o.id).is_some_and(|(name, _)| name == p.id));
+    all.iter()
+        .filter(|p| !dated(p))
+        .map(|p| {
+            let mut own = p.without_fallbacks();
+            if let Some((name, day)) = day(&p.id) {
+                own.id = format!("{name}@{day}");
+            }
+            own
+        })
+        .collect()
+});
+
+static VERTEX_GEMINI: LazyLock<Vec<Profile>> =
+    LazyLock::new(|| CATALOG.google.iter().filter(|p| !p.id.ends_with("-latest")).cloned().collect());
+
+/// `claude-haiku-4-5-20251001` as its name and its day.
+fn day(id: &str) -> Option<(&str, &str)> {
+    id.rsplit_once('-')
+        .filter(|(_, d)| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Profile {
     /// The same without the models that would take over a refused answer.
     pub fn without_fallbacks(&self) -> Self {
@@ -59,7 +84,7 @@ impl Profile {
     }
 }
 
-/// The known models of a provider (`llm::PROVIDERS`); none for one that runs the user's own.
+/// The known models of a provider (`llm::PROVIDERS`, Vertex AI); none for one that runs the user's own.
 pub fn models(provider: &str) -> &'static [Profile] {
     match provider {
         "anthropic" => &CATALOG.anthropic,
@@ -67,6 +92,8 @@ pub fn models(provider: &str) -> &'static [Profile] {
         "openai" => &CATALOG.openai,
         "azure-openai" => &CATALOG.azure,
         "gemini" => &CATALOG.google,
+        crate::llm::VERTEX_ANTHROPIC => &VERTEX_ANTHROPIC,
+        crate::llm::VERTEX_GEMINI => &VERTEX_GEMINI,
         _ => &[],
     }
 }

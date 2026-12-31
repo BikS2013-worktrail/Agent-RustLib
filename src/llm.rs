@@ -5,14 +5,20 @@
 //!   gemini                      Gemini generateContent
 //!   ollama, litellm, mlx        OpenAI chat completions
 //!
-//! And DeepSeek (`DEEPSEEK`), in the form of chat completions with its own rules for thinking. It is not in
-//! `PROVIDERS`, which applications offer to their users as the standard ones; who names it can use it.
+//! The two of Azure are entered with a key or with Microsoft Entra ID (`auth`).
+//!
+//! Vertex AI (`VERTEX_GEMINI`, `VERTEX_ANTHROPIC`) gives Gemini and Claude in the forms above, entered with Google's
+//! credentials. And DeepSeek (`DEEPSEEK`), in the form of chat completions with its own rules for thinking. These are not in
+//! `PROVIDERS`, which applications offer to their users as the standard ones; who names them can use them.
 //!
 //! Nothing has a default: a missing setting is an error that names it. What a provider sends for its own later use
 //! (sealed thinking, signatures) is kept in `Raw` and sent back only to the same model. A model of the catalogue is
 //! asked as the catalogue says; any other in the general form of its provider.
 
+mod auth;
 mod read;
+
+pub use auth::needs_with;
 
 use crate::catalog::{self, Profile};
 use crate::entry::{Picture, Raw, ToolCall, Usage};
@@ -36,9 +42,11 @@ pub const PROVIDERS: [&str; 8] = [
 ];
 /// Beside the standard ones, for an application that names it.
 pub const DEEPSEEK: &str = "deepseek";
+pub const VERTEX_GEMINI: &str = "vertex-gemini";
+pub const VERTEX_ANTHROPIC: &str = "vertex-anthropic";
 pub const THINKING: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// The variables a provider cannot do without.
+/// The variables a provider cannot do without; for Azure, when it is entered with its key (see `needs_with`).
 pub fn needs(provider: &str) -> &'static [&'static str] {
     match provider {
         "openai" => &["OPENAI_API_KEY"],
@@ -50,6 +58,7 @@ pub fn needs(provider: &str) -> &'static [&'static str] {
         "litellm" => &["LITELLM_PROXY_URL", "LITELLM_MASTER_KEY"],
         "mlx" => &["OPENAI_BASE_URL"],
         DEEPSEEK => &["DEEPSEEK_API_KEY"],
+        VERTEX_GEMINI | VERTEX_ANTHROPIC => &["GOOGLE_AUTH", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
         _ => &[],
     }
 }
@@ -116,6 +125,15 @@ pub struct Request {
     pub max_output: Option<u64>,
 }
 
+/// The form an answer must have.
+pub struct Form {
+    /// Letters, digits, `_` and `-`.
+    pub name: String,
+    /// A JSON Schema of an object. For all providers to take it, every object names all its properties as `required` and
+    /// says `additionalProperties: false`; what may be missing is of type `["string", "null"]`.
+    pub schema: Value,
+}
+
 pub enum Delta {
     Text(String),
     Thinking(String),
@@ -135,6 +153,18 @@ pub struct Reply {
     /// Why it was refused, when the provider said so.
     pub why: Option<String>,
     pub http_status: u16,
+}
+
+impl Reply {
+    /// The answer to a request with a `Form`. An error when it was cut, refused, or is not JSON after all.
+    pub fn value(&self) -> std::result::Result<Value, String> {
+        match self.stop.as_str() {
+            "stop" => serde_json::from_str(&self.text).map_err(|e| format!("The answer is not in the form that was asked: {e}")),
+            "length" => Err("The answer was cut at the longest output.".into()),
+            "refusal" => Err(self.why.clone().unwrap_or_else(|| "The model refused to answer.".into())),
+            other => Err(format!("The model ended with '{other}' and not with an answer.")),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -191,6 +221,7 @@ pub struct Model {
     http: reqwest::Client,
     claude: Option<anthropic::Client>,
     profile: Option<Profile>,
+    tokens: Option<auth::Tokens>,
 }
 
 /// A request ready to be sent, and to be written to the call log.
@@ -217,7 +248,9 @@ fn base(url: &str) -> &str {
 impl Model {
     pub fn new(settings: ModelSettings) -> Result<Self> {
         let mut problems = Vec::new();
-        if !PROVIDERS.contains(&settings.provider.as_str()) && settings.provider != DEEPSEEK {
+        if !PROVIDERS.contains(&settings.provider.as_str())
+            && ![DEEPSEEK, VERTEX_GEMINI, VERTEX_ANTHROPIC].contains(&settings.provider.as_str())
+        {
             problems.push(format!(
                 "The provider '{}' is not one of: {}.",
                 settings.provider,
@@ -243,9 +276,18 @@ impl Model {
                 problems.push(format!("The {what} is not set."));
             }
         }
-        for name in needs(&settings.provider) {
-            if settings.vars.get(*name).is_none_or(|v| v.trim().is_empty()) {
+        for name in needs_with(&settings.provider, &settings.vars) {
+            if settings.vars.get(name).is_none_or(|v| v.trim().is_empty()) {
                 problems.push(format!("{name} is not set; the provider {} needs it.", settings.provider));
+            }
+        }
+        if settings.provider.starts_with("vertex-") {
+            // They become parts of the address the token is sent to.
+            for name in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"] {
+                let value = settings.vars.get(name).map_or("", String::as_str);
+                if !value.chars().all(|c| c.is_ascii_alphanumeric() || "-.:".contains(c)) {
+                    problems.push(format!("{name} '{value}' is not a name of Google Cloud."));
+                }
             }
         }
         if !problems.is_empty() {
@@ -259,6 +301,7 @@ impl Model {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(Error::other)?;
+        let tokens = auth::Tokens::of(&settings.provider, &settings.vars, &http).map_err(Error::config)?;
         let var = |name: &str| settings.vars.get(name).cloned().unwrap_or_default();
         let claude = match settings.provider.as_str() {
             "anthropic" => {
@@ -278,12 +321,32 @@ impl Model {
                 let url = base(&url).trim_end_matches("/v1/messages").trim_end_matches("/v1").to_string();
                 let c = foundry::Client::builder()
                     .base_url(url)
-                    .auth(foundry::Auth::ApiKey(var("AZURE_AI_INFERENCE_KEY")))
+                    .auth(match tokens {
+                        // Put on each request by `send`.
+                        Some(_) => foundry::Auth::None,
+                        None => foundry::Auth::ApiKey(var("AZURE_AI_INFERENCE_KEY")),
+                    })
                     .timeout(wait)
                     .max_redirects(0)
                     .max_retries(0)
                     .build()
                     .map_err(|e| Error::config(format!("azure-anthropic: {e}")))?;
+                let inner: &anthropic::Client = c.as_ref();
+                Some(inner.clone())
+            }
+            VERTEX_ANTHROPIC => {
+                use anthropic::platforms::vertex;
+                let mut b = vertex::Client::builder()
+                    .project(var("GOOGLE_CLOUD_PROJECT"))
+                    .region(var("GOOGLE_CLOUD_LOCATION"))
+                    .auth(vertex::Auth::None)
+                    .timeout(wait)
+                    .max_redirects(0)
+                    .max_retries(0);
+                if let Some(url) = settings.vars.get("ANTHROPIC_VERTEX_BASE_URL").filter(|u| !u.is_empty()) {
+                    b = b.base_url(base(url).to_string());
+                }
+                let c = b.build().map_err(|e| Error::config(format!("{VERTEX_ANTHROPIC}: {e}")))?;
                 let inner: &anthropic::Client = c.as_ref();
                 Some(inner.clone())
             }
@@ -303,6 +366,7 @@ impl Model {
             http,
             claude,
             profile,
+            tokens,
         })
     }
 
@@ -402,7 +466,10 @@ impl Model {
                     ),
                     url => format!("{}/responses", base(url)),
                 },
-                headers: vec![("api-key", self.var("AZURE_OPENAI_API_KEY").to_string())],
+                headers: match self.tokens {
+                    Some(_) => Vec::new(),
+                    None => vec![("api-key", self.var("AZURE_OPENAI_API_KEY").to_string())],
+                },
             },
             "gemini" => Prepared {
                 body: self.gemini_body(r),
@@ -416,7 +483,25 @@ impl Model {
                 ),
                 headers: vec![("x-goog-api-key", self.var("GOOGLE_API_KEY").to_string())],
             },
-            "anthropic" | "azure-anthropic" => Prepared {
+            VERTEX_GEMINI => {
+                let place = self.var("GOOGLE_CLOUD_LOCATION");
+                let host = match (self.var("GOOGLE_VERTEX_BASE_URL"), place) {
+                    ("", "global") => "https://aiplatform.googleapis.com".to_string(),
+                    ("", "us" | "eu") => format!("https://aiplatform.{place}.rep.googleapis.com"),
+                    ("", _) => format!("https://{place}-aiplatform.googleapis.com"),
+                    (url, _) => base(url).to_string(),
+                };
+                Prepared {
+                    body: self.gemini_body(r),
+                    url: format!(
+                        "{host}/v1/projects/{}/locations/{place}/publishers/google/models/{}:streamGenerateContent?alt=sse",
+                        self.var("GOOGLE_CLOUD_PROJECT"),
+                        self.settings.model
+                    ),
+                    headers: Vec::new(),
+                }
+            }
+            "anthropic" | "azure-anthropic" | VERTEX_ANTHROPIC => Prepared {
                 body: self.claude_body(r),
                 url: String::new(),
                 headers: match &self.profile {
@@ -461,12 +546,40 @@ impl Model {
         }
     }
 
+    /// The same request, with an answer that must have this form: the provider holds the model to it. Read the answer
+    /// with `Reply::value`. An error where the provider has no such thing.
+    pub fn prepare_as(&self, r: &Request, form: &Form) -> Result<Prepared> {
+        let mut p = self.prepare(r);
+        let (name, schema) = (&form.name, &form.schema);
+        match self.settings.provider.as_str() {
+            "openai" | "azure-openai" => {
+                p.body["text"]["format"] = json!({"type": "json_schema", "name": name, "schema": schema, "strict": true});
+            }
+            "anthropic" | "azure-anthropic" | VERTEX_ANTHROPIC => {
+                p.body["output_config"]["format"] = json!({"type": "json_schema", "schema": schema});
+            }
+            "gemini" | VERTEX_GEMINI => {
+                p.body["generationConfig"]["responseMimeType"] = json!("application/json");
+                p.body["generationConfig"]["responseJsonSchema"] = schema.clone();
+            }
+            "ollama" | "litellm" => {
+                p.body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": true}});
+            }
+            other => return Err(Error::bad(format!("The provider {other} does not hold an answer to a form."))),
+        }
+        Ok(p)
+    }
+
     /// Sends a request once and reads its answer to the end.
     pub async fn send(&self, p: &Prepared, on: OnDelta<'_>) -> Got<Reply> {
         let mut reader = Reader::of(&self.settings.provider);
+        let token = match &self.tokens {
+            Some(t) => Some(format!("Bearer {}", t.token().await?)),
+            None => None,
+        };
         let status = match self.settings.provider.as_str() {
-            "anthropic" | "azure-anthropic" => self.claude(p, &mut reader, on).await?,
-            _ => stream(self.post(p).await?, &mut reader, on).await?,
+            "anthropic" | "azure-anthropic" | VERTEX_ANTHROPIC => self.claude(p, token, &mut reader, on).await?,
+            _ => stream(self.post(p, token).await?, &mut reader, on).await?,
         };
         let mut reply = reader.finish()?;
         reply.http_status = status;
@@ -480,12 +593,15 @@ impl Model {
     }
 
     /// The body goes as it was prepared, and so as it is logged; the SDK carries it.
-    async fn claude(&self, p: &Prepared, reader: &mut Reader, on: OnDelta<'_>) -> Got<u16> {
+    async fn claude(&self, p: &Prepared, token: Option<String>, reader: &mut Reader, on: OnDelta<'_>) -> Got<u16> {
         let client = self.claude.as_ref().expect("built for the Claude providers");
         let nothing = anthropic::types::messages::MessageCreateParams::new(self.settings.model.as_str(), Vec::new(), 1);
         let mut call = client.messages().create_stream(nothing).json_body(&p.body);
         for (name, value) in &p.headers {
             call = call.header(*name, value.as_str());
+        }
+        if let Some(token) = token {
+            call = call.header("authorization", token);
         }
         let mut events = call.unvalidated().await.map_err(|e| claude_failure(&e.into()))?;
         let status = events.status().as_u16();
@@ -497,10 +613,13 @@ impl Model {
         Ok(status)
     }
 
-    async fn post(&self, p: &Prepared) -> Got<reqwest::Response> {
+    async fn post(&self, p: &Prepared, token: Option<String>) -> Got<reqwest::Response> {
         let mut q = self.http.post(&p.url).header("accept", "text/event-stream").json(&p.body);
         for (name, value) in &p.headers {
             q = q.header(*name, value);
+        }
+        if let Some(token) = token {
+            q = q.header("authorization", token);
         }
         let res = q.send().await.map_err(network)?;
         let status = res.status().as_u16();

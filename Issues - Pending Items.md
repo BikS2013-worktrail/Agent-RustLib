@@ -2,6 +2,14 @@
 
 ## Pending
 
+- **Entra ID, Vertex AI and answers of a fixed form were not tried for real** (2026-12-31): only with stand-ins. To be tried: `az login` with
+  Azure OpenAI and with Claude on Foundry; `gcloud` with Gemini and with Claude on Vertex AI, whose betas (`thinking-binding-controls`) may be refused.
+- Claude on Vertex AI gives answers of a fixed form only if the organisation's policy allows it
+  (`constraints/vertexai.allowedPartnerModelFeatures`, feature `structured_outputs`); by Google's page it is off at first.
+- The tests of translator, Untype-2 and agent-daily-rs were not run after the change of 2026-12-31. Nothing public was changed or removed.
+- An application that offers Entra ID must check its settings with `needs_with`, not `needs`, and pass the new variables on.
+- Managed identity is asked at the service of virtual machines; App Service, Functions, Container Apps and workload identity on Kubernetes have others.
+
 - **Claude was not asked for real through this library** (2026-12-29): the key in the shell is refused by Foundry (401). The form of the
   requests is compared with the recording for every model, and the answers with a stand-in. OpenAI, Gemini and Azure OpenAI were asked
   for real, with tools; from untype-2 also with a picture.
@@ -21,6 +29,8 @@
 - 2026-12-29: `anthropic 0.5.0`, `reqwest 0.13.5`, `rusqlite 0.44.0`, `tokio 1.55`, `futures-util 0.3.34`, `serde 1.0.230`,
   `serde_json 1.0.157`, `sha2 0.11.3`, `tempfile 3.27.0` (tests): versions already in use in translator and Untype-2. `cargo audit`: 0
   vulnerabilities in 219 crates.
+
+- 2026-12-31: no new dependency; the feature `vertex-no-google-auth` of `anthropic 0.5.0` was switched on, which brings none.
 
 ## Completed
 
