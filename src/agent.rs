@@ -5,7 +5,7 @@
 mod long;
 
 use crate::entry::{Body, Entry, ToolCall, Wake};
-use crate::llm::{Delta, Failure, Message, Model, Reply, Request};
+use crate::llm::{Delta, Failure, Message, Model, Reply, Request, ToolSpec};
 use crate::store::{CallEnd, CallLog, Conversation, Store};
 use crate::tools::{Call, Cx, Output, Step, Tool, Woken};
 use crate::{Error, Result, cut, now_ms};
@@ -56,9 +56,43 @@ pub trait App: Send + Sync + Sized + 'static {
         false
     }
 
+    /// The description the model is given of a tool, when it is not the tool's own.
+    fn describes(&self, _tool: &str) -> Option<String> {
+        None
+    }
+
+    /// What asks the model for the summary of a conversation (`Long::Summarize`).
+    fn summary(&self) -> Summary {
+        Summary::default()
+    }
+
     /// What the agent itself says to the user.
     fn words(&self) -> Words {
         Words::ENGLISH
+    }
+}
+
+/// What the model is told when it is to write a summary.
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub system: String,
+    /// Asked behind the conversation.
+    pub request: String,
+}
+
+impl Summary {
+    pub const SYSTEM: &str = "You summarize a conversation faithfully and briefly, in its own language.";
+    pub const REQUEST: &str = "Summarize this conversation for yourself, so that you can go on without it: what the user wants and \
+         prefers, what was asked and answered, the facts found with the ids of the passages they rest on, and what is still open. \
+         Write only the summary.";
+}
+
+impl Default for Summary {
+    fn default() -> Self {
+        Self {
+            system: Self::SYSTEM.into(),
+            request: Self::REQUEST.into(),
+        }
     }
 }
 
@@ -726,7 +760,7 @@ impl<A: App> Agent<A> {
                 system,
                 max_output: long::room(&messages, &model),
                 messages,
-                tools: tools.iter().map(|t| t.spec()).collect(),
+                tools: tools.iter().map(|t| self.spec(t)).collect(),
                 cache_key: format!("{}-{}-{id}", settings.cache_prefix, conversation.created_at),
             };
             let start = now_ms();
@@ -905,6 +939,14 @@ impl<A: App> Agent<A> {
             system.push_str("</memories>");
         }
         Ok(system)
+    }
+
+    fn spec(&self, tool: &Tool<A>) -> ToolSpec {
+        let mut spec = tool.spec();
+        if let Some(own) = self.app().describes(tool.name) {
+            spec.description = own;
+        }
+        spec
     }
 
     /// The tools a conversation is given now.

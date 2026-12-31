@@ -17,7 +17,8 @@ next begins, so a run cut off by a crash goes on from its last step (`resume`). 
 - **What an application may differ in** (methods of `App` with an answer of their own for who does not: added 2026-12-29 for
   Finn). `model(conversation)`: the model of that conversation in the place of the settings' (a conversation on another
   profile, a sub-agent). `gives(category, tool, conversation)`: `offers` by the tool's category too, for two tools of one name for two kinds of
-  conversation. `Agent::replace_tools`: a second list of tools, beside those the agent was made with, put in
+  conversation. `describes(tool)` and `summary()` (added 2026-12-31 for agent-daily-rs): the description of a tool and what asks for
+  a summary in other words than the library's, asked before each request. `Agent::replace_tools`: a second list of tools, beside those the agent was made with, put in
   place whole while it runs; it holds from the next request.
 
 ## Calls that wait (`tools::Wait`, added 2026-12-29 for Finn)

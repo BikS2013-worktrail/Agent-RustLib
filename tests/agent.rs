@@ -2,7 +2,7 @@
 
 mod common;
 
-use agent_rustlib::agent::{Agent, App, Long, Question, Settings, messages};
+use agent_rustlib::agent::{Agent, App, Long, Question, Settings, Summary, messages};
 use agent_rustlib::entry::{Body, Picture, ToolCall};
 use agent_rustlib::llm::{Message, Model};
 use agent_rustlib::store::{CallFilter, Conversation, JsonlOptions, JsonlStore, SqliteOptions, SqliteStore, Store, Words};
@@ -19,6 +19,8 @@ struct Helper {
     in_turn: bool,
     /// The model of the conversations about "elsewhere".
     elsewhere: Option<Arc<Model>>,
+    /// It has its own description of a tool, and its own words for a summary.
+    own_words: bool,
 }
 
 impl App for Helper {
@@ -36,6 +38,18 @@ impl App for Helper {
     }
     fn in_turn(&self) -> bool {
         self.in_turn
+    }
+    fn describes(&self, tool: &str) -> Option<String> {
+        (self.own_words && tool == "only_books").then(|| "OWN".into())
+    }
+    fn summary(&self) -> Summary {
+        match self.own_words {
+            true => Summary {
+                system: "SHORT".into(),
+                request: "Summarize this MY WAY".into(),
+            },
+            false => Summary::default(),
+        }
     }
     fn model(&self, c: &Conversation) -> Option<Arc<Model>> {
         self.elsewhere.clone().filter(|_| c.subject.as_deref() == Some("elsewhere"))
@@ -474,8 +488,12 @@ async fn a_long_conversation_is_summarized() {
         ])
     })
     .await;
-    let agent = agent(store.clone(), configured(&server.address, |_, _| {}));
-    let id = store.create(None, "t").unwrap();
+    let helper = Helper {
+        own_words: true,
+        ..Helper::default()
+    };
+    let agent = agent_of(store.clone(), configured(&server.address, |_, _| {}), helper);
+    let id = store.create(Some("a book"), "t").unwrap();
     for q in ["one", "two"] {
         agent.ask(id, Question::new(q)).unwrap();
         settle(&agent, id).await;
@@ -484,6 +502,18 @@ async fn a_long_conversation_is_summarized() {
         said(&*store, id),
         ["user one", "stop re one", "user two", "note SUMMARY", "stop re two"]
     );
+    // In the application's own words, as the description of the tool is.
+    {
+        let asked = server.asked.lock().unwrap();
+        let messages = asked[1].1["messages"].as_array().unwrap().clone();
+        assert_eq!(
+            (&messages[0]["content"], &messages.last().unwrap()["content"]),
+            (&json!("SHORT"), &json!("Summarize this MY WAY"))
+        );
+        let tools = asked[0].1["tools"].as_array().unwrap().clone();
+        let own: Vec<_> = tools.iter().filter(|t| t["function"]["description"] == "OWN").collect();
+        assert!(own.len() == 1 && own[0]["function"]["name"] == "only_books");
+    }
     let sent = server.asked.lock().unwrap().last().unwrap().1["messages"].clone();
     assert_eq!(sent.as_array().unwrap().len(), 3);
     assert_eq!(sent[1]["content"], "Summary of our conversation so far:\nSUMMARY");

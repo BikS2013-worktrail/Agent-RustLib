@@ -266,13 +266,10 @@ impl<A: App> Agent<A> {
         if older.is_empty() {
             return Ok(true);
         }
-        older.push(Message::User(
-            "Summarize this conversation for yourself, so that you can go on without it: what the user wants and prefers, what was \
-             asked and answered, the facts found with the ids of the passages they rest on, and what is still open. Write only the summary."
-                .into(),
-        ));
+        let summary = self.app().summary();
+        older.push(Message::User(summary.request));
         let request = Request {
-            system: "You summarize a conversation faithfully and briefly, in its own language.".into(),
+            system: summary.system,
             messages: older,
             tools: vec![],
             cache_key: format!("summary-{id}"),
